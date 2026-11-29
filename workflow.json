@@ -1,0 +1,447 @@
+{
+  "name": "n8n-hubspot-offline-conversion-capi-feedback-loop",
+  "active": false,
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "*/30 * * * *"
+            }
+          ]
+        }
+      },
+      "id": "node_schedule_trigger",
+      "name": "Every 30m Lifecycle Sync Schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -1560,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "hubspot-offline-capi-sync",
+        "authentication": "headerAuth",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "node_webhook_trigger",
+      "name": "Manual / On-Demand CAPI Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -1560,
+        460
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "name": "YOUR_WEBHOOK_HEADER_AUTH_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "content": "## 1. Trigger & Guardrail Configuration\nRuns every 30 minutes or on-demand via authenticated webhook. Enforces `SANDBOX_MODE=true` by default (a request can force sandbox ON, never OFF), validates required env secrets, pins each platform's API version, and fails fast if no ad platform is configured.",
+        "height": 220,
+        "width": 360,
+        "color": 4
+      },
+      "id": "sticky_stage_1_config",
+      "name": "Sticky: Stage 1 - Trigger & Config",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1600,
+        -20
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const rawInput = $input.first()?.json || {};\nconst body = rawInput.body && typeof rawInput.body === 'object' ? rawInput.body : {};\n\nlet env = {};\ntry {\n  env = $env || {};\n} catch (_e) {\n  throw new Error('Environment variable access is blocked in Code nodes (N8N_BLOCK_ENV_ACCESS_IN_NODE). Set it to false on your n8n instance to run this workflow.');\n}\n\nfunction parseBool(val, fallback) {\n  if (typeof val === 'boolean') return val;\n  if (typeof val === 'string') {\n    const v = val.trim().toLowerCase();\n    if (['true', '1', 'yes', 'y'].includes(v)) return true;\n    if (['false', '0', 'no', 'n'].includes(v)) return false;\n  }\n  return fallback;\n}\n\nfunction parseNum(val, fallback, minVal, maxVal) {\n  if (val === undefined || val === null || val === '') return fallback;\n  const n = Number(val);\n  if (!Number.isFinite(n)) return fallback;\n  if (typeof minVal === 'number' && n < minVal) return minVal;\n  if (typeof maxVal === 'number' && n > maxVal) return maxVal;\n  return n;\n}\n\nconst pick = (bKey, eKey) => (body[bKey] !== undefined ? body[bKey] : env[eKey]);\nconst has = (k) => Boolean(String(env[k] || '').trim());\n\n// SANDBOX_MODE defaults to true. A webhook payload can force sandbox ON,\n// but only SANDBOX_MODE in $env can switch it OFF.\nconst sandboxMode = parseBool(env.SANDBOX_MODE, true) || parseBool(body.sandbox_mode, false);\nconst lookbackMinutes = parseNum(pick('lookback_minutes', 'LOOKBACK_MINUTES'), 60, 5, 10080);\nconst maxBatchEvents = parseNum(pick('max_batch_events', 'MAX_BATCH_EVENTS'), 100, 1, 500);\nconst retryMaxAttempts = parseNum(pick('retry_max_attempts', 'RETRY_MAX_ATTEMPTS'), 3, 1, 8);\nconst retryBaseDelayMs = parseNum(pick('retry_base_delay_ms', 'RETRY_BASE_DELAY_MS'), 1500, 250, 15000);\nconst sqlValue = parseNum(env.SQL_CONVERSION_VALUE, 0, 0, 1000000000);\n\nconst rawRunId = String(body.run_id || `run_${new Date().toISOString().replace(/[:.]/g, '-')}`);\nconst runId = rawRunId.replace(/[^\\w.-]/g, '').slice(0, 64) || `run_${Date.now()}`;\n\nconst missingRequired = ['HUBSPOT_ACCESS_TOKEN'].filter((k) => !has(k));\nif (missingRequired.length > 0) {\n  throw new Error(`Configuration validation failed. Missing required environment variables: ${missingRequired.join(', ')}`);\n}\n\nconst targetMilestonesRaw = String(pick('target_milestones', 'TARGET_MILESTONES') || 'SQL,OPPORTUNITY,CLOSED_WON');\nconst allowedMilestones = ['SQL', 'OPPORTUNITY', 'CLOSED_WON'];\nconst targetMilestones = targetMilestonesRaw\n  .split(',')\n  .map((s) => s.trim().toUpperCase().replace(/[\\s-]+/g, '_'))\n  .filter((s) => allowedMilestones.includes(s));\nconst finalMilestones = targetMilestones.length > 0 ? targetMilestones : allowedMilestones;\n\nconst linkedinEnabled = has('LINKEDIN_ACCESS_TOKEN');\nconst googleAdsEnabled = has('GOOGLE_ADS_DEVELOPER_TOKEN') && has('GOOGLE_ADS_ACCESS_TOKEN') && has('GOOGLE_ADS_CUSTOMER_ID') && has('GOOGLE_ADS_CONVERSION_ACTION_SQL');\nconst metaCapiEnabled = has('META_PIXEL_ID') && has('META_CAPI_ACCESS_TOKEN');\n\nif (!linkedinEnabled && !googleAdsEnabled && !metaCapiEnabled) {\n  throw new Error('No ad platform is configured. Set the LinkedIn, Google Ads or Meta CAPI environment variables (see .env.example).');\n}\n\n// API versions are pinned in env because every platform sunsets versions on a fixed cadence.\nconst liVersion = /^\\d{6}$/.test(String(env.LINKEDIN_API_VERSION || '').trim()) ? String(env.LINKEDIN_API_VERSION).trim() : '202605';\nconst gadsVersion = /^v\\d+$/.test(String(env.GOOGLE_ADS_API_VERSION || '').trim()) ? String(env.GOOGLE_ADS_API_VERSION).trim() : 'v26';\nconst metaVersion = /^v\\d+\\.\\d+$/.test(String(env.META_GRAPH_API_VERSION || '').trim()) ? String(env.META_GRAPH_API_VERSION).trim() : 'v25.0';\n\nconst sinceIso = new Date(Date.now() - lookbackMinutes * 60 * 1000).toISOString();\n\n// Secrets and the Slack webhook URL are intentionally NOT emitted; downstream nodes read env directly.\nreturn [\n  {\n    json: {\n      run_id: runId,\n      triggered_at: new Date().toISOString(),\n      since_iso: sinceIso,\n      sandbox_mode: sandboxMode,\n      lookback_minutes: lookbackMinutes,\n      max_batch_events: maxBatchEvents,\n      retry_max_attempts: retryMaxAttempts,\n      retry_base_delay_ms: retryBaseDelayMs,\n      target_milestones: finalMilestones,\n      currency_code: String(env.DEFAULT_CURRENCY || 'USD').trim().toUpperCase(),\n      sql_value: sqlValue,\n      linkedin_version: liVersion,\n      google_ads_version: gadsVersion,\n      meta_graph_version: metaVersion,\n      linkedin_enabled: linkedinEnabled,\n      google_ads_enabled: googleAdsEnabled,\n      meta_capi_enabled: metaCapiEnabled,\n      should_notify_slack: !sandboxMode && has('SLACK_WEBHOOK_URL')\n    }\n  }\n];\n"
+      },
+      "id": "node_normalize_config",
+      "name": "Normalize & Validate Config",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1280,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const cfg = $input.first().json;\n\nlet env = {};\ntry {\n  env = $env || {};\n} catch (_e) {\n  throw new Error('Environment variable access is blocked in Code nodes (N8N_BLOCK_ENV_ACCESS_IN_NODE). Set it to false on your n8n instance to run this workflow.');\n}\n\nconst httpRequest = this.helpers && typeof this.helpers.httpRequest === 'function' ? this.helpers.httpRequest.bind(this.helpers) : null;\nconst sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\n\nfunction parseJsonSafe(raw) {\n  if (!raw) return {};\n  if (typeof raw === 'object') return raw;\n  try {\n    return JSON.parse(String(raw));\n  } catch (_e) {\n    return {};\n  }\n}\n\nasync function postJson(url, headers, payload, maxAttempts, baseDelayMs) {\n  let lastErr;\n  for (let attempt = 1; attempt <= maxAttempts; attempt++) {\n    try {\n      if (httpRequest) {\n        return parseJsonSafe(await httpRequest({ method: 'POST', url, headers, body: payload, json: true }));\n      }\n      if (typeof fetch === 'function') {\n        const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(payload) });\n        if (!res.ok) {\n          const err = new Error(`HTTP ${res.status} from ${url.split('?')[0]}`);\n          err.statusCode = res.status;\n          throw err;\n        }\n        return parseJsonSafe(await res.text());\n      }\n      throw new Error('No HTTP client available in n8n Code node execution context.');\n    } catch (err) {\n      lastErr = err;\n      const status = Number(err?.statusCode || err?.httpCode || err?.response?.status || err?.response?.statusCode || 0);\n      if ((status === 429 || status >= 500 || status === 0) && attempt < maxAttempts) {\n        await sleep(baseDelayMs * Math.pow(2, attempt - 1));\n        continue;\n      }\n      throw err;\n    }\n  }\n  throw lastErr || new Error('Request failed');\n}\n\nconst hsHeaders = {\n  Authorization: `Bearer ${String(env.HUBSPOT_ACCESS_TOKEN || '').trim()}`,\n  'Content-Type': 'application/json',\n  Accept: 'application/json'\n};\nconst hsPost = (url, payload) => postJson(url, hsHeaders, payload, cfg.retry_max_attempts, cfg.retry_base_delay_ms);\n\nconst sinceMs = Date.parse(cfg.since_iso) || (Date.now() - 3600000);\nconst targets = new Set(cfg.target_milestones || []);\n\nasync function searchAll(url, body, cap) {\n  const out = [];\n  let after;\n  let pages = 0;\n  do {\n    const resp = await hsPost(url, after ? { ...body, after } : body);\n    out.push(...(Array.isArray(resp?.results) ? resp.results : []));\n    after = resp?.paging?.next?.after || null;\n    pages += 1;\n    if (after && out.length < cap) await sleep(260);\n  } while (after && out.length < cap && pages < 10);\n  return out.slice(0, cap);\n}\n\nconst CONTACT_PROPS = [\n  'email', 'firstname', 'lastname', 'phone', 'lifecyclestage',\n  'hs_lifecyclestage_salesqualifiedlead_date',\n  'hs_linkedin_click_id', 'li_fat_id', 'gclid', 'wbraid', 'gbraid', 'fbc', 'fbp'\n];\n\n// SQL milestone: contacts that ENTERED the SQL stage inside the window (not merely edited while in it).\nlet sqlContacts = [];\nif (targets.has('SQL')) {\n  sqlContacts = await searchAll('https://api.hubapi.com/crm/v3/objects/contacts/search', {\n    filterGroups: [{ filters: [{ propertyName: 'hs_lifecyclestage_salesqualifiedlead_date', operator: 'GTE', value: String(sinceMs) }] }],\n    properties: CONTACT_PROPS,\n    limit: 100\n  }, cfg.max_batch_events);\n  await sleep(260);\n}\n\n// Opportunity = deals CREATED in the window. Closed-Won = deals that were WON with a close date in the window.\nconst dealGroups = [];\nif (targets.has('OPPORTUNITY')) {\n  dealGroups.push({ filters: [{ propertyName: 'createdate', operator: 'GTE', value: String(sinceMs) }] });\n}\nif (targets.has('CLOSED_WON')) {\n  dealGroups.push({\n    filters: [\n      { propertyName: 'hs_is_closed_won', operator: 'EQ', value: 'true' },\n      { propertyName: 'closedate', operator: 'GTE', value: String(sinceMs) }\n    ]\n  });\n}\n\nlet deals = [];\nif (dealGroups.length > 0) {\n  deals = await searchAll('https://api.hubapi.com/crm/v3/objects/deals/search', {\n    filterGroups: dealGroups,\n    properties: ['dealname', 'dealstage', 'hs_is_closed', 'hs_is_closed_won', 'amount', 'closedate', 'createdate'],\n    limit: 100\n  }, cfg.max_batch_events);\n}\n\nconst dealIds = deals.map((d) => String(d.id || d.properties?.hs_object_id || '')).filter(Boolean);\nconst dealToContactIds = new Map();\nconst contactIdsFromDeals = new Set();\n\nfor (let i = 0; i < dealIds.length; i += 100) {\n  const batchIds = dealIds.slice(i, i + 100);\n  const assocResp = await hsPost('https://api.hubapi.com/crm/v4/associations/deals/contacts/batch/read', {\n    inputs: batchIds.map((id) => ({ id }))\n  });\n  const assocResults = Array.isArray(assocResp?.results) ? assocResp.results : [];\n  for (const row of assocResults) {\n    const dId = String(row?.from?.id || '');\n    const targetsArr = Array.isArray(row?.to) ? row.to : [];\n    const cIds = targetsArr.map((t) => String(t?.toObjectId || t?.id || '')).filter(Boolean);\n    if (dId && cIds.length > 0) {\n      dealToContactIds.set(dId, cIds);\n      for (const cId of cIds) contactIdsFromDeals.add(cId);\n    }\n  }\n  if (i + 100 < dealIds.length) await sleep(260);\n}\n\nconst contactMap = new Map();\nconst sqlContactIds = [];\nfor (const c of sqlContacts) {\n  const id = String(c.id || c.properties?.hs_object_id || '');\n  if (id) {\n    contactMap.set(id, c.properties || {});\n    sqlContactIds.push(id);\n  }\n}\n\nconst missingContactIds = Array.from(contactIdsFromDeals).filter((id) => !contactMap.has(id));\nfor (let i = 0; i < missingContactIds.length; i += 100) {\n  const batchMissing = missingContactIds.slice(i, i + 100);\n  const extraResp = await hsPost('https://api.hubapi.com/crm/v3/objects/contacts/batch/read', {\n    properties: CONTACT_PROPS,\n    inputs: batchMissing.map((id) => ({ id }))\n  });\n  const extraResults = Array.isArray(extraResp?.results) ? extraResp.results : [];\n  for (const c of extraResults) {\n    const id = String(c.id || c.properties?.hs_object_id || '');\n    if (id) contactMap.set(id, c.properties || {});\n  }\n  if (i + 100 < missingContactIds.length) await sleep(260);\n}\n\nreturn [\n  {\n    json: {\n      ...cfg,\n      raw_contacts_count: sqlContacts.length,\n      raw_deals_count: deals.length,\n      sql_contact_ids: sqlContactIds,\n      contacts_by_id: Object.fromEntries(contactMap.entries()),\n      deals_list: deals.map((d) => {\n        const id = String(d.id || d.properties?.hs_object_id || '');\n        return { deal_id: id, properties: d.properties || {}, associated_contact_ids: dealToContactIds.get(id) || [] };\n      })\n    }\n  }\n];\n"
+      },
+      "id": "node_fetch_hubspot_milestones",
+      "name": "Fetch HubSpot Lifecycle & Deal Milestones",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1000,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 2. HubSpot Milestone Extraction\nFinds contacts that ENTERED the SQL stage, deals CREATED (Opportunity) and deals WON (Closed-Won) inside the lookback window, with paging. Associated contacts are fetched so each milestone carries attribution and PII fields.",
+        "height": 220,
+        "width": 360,
+        "color": 5
+      },
+      "id": "sticky_stage_2_hubspot",
+      "name": "Sticky: Stage 2 - HubSpot Extraction",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1040,
+        -20
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const ctx = $input.first().json;\n\nconst K256 = [\n  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,\n  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,\n  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,\n  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,\n  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,\n  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,\n  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,\n  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2\n];\n\n// Pure-JS SHA-256 fallback so the workflow does not depend on NODE_FUNCTION_ALLOW_BUILTIN=crypto.\nfunction sha256Pure(input) {\n  const bytes = Array.from(Buffer.from(String(input), 'utf8'));\n  const bitLen = bytes.length * 8;\n  bytes.push(0x80);\n  while (bytes.length % 64 !== 56) bytes.push(0);\n  const hi = Math.floor(bitLen / 0x100000000);\n  const lo = bitLen >>> 0;\n  for (const v of [hi, lo]) bytes.push((v >>> 24) & 255, (v >>> 16) & 255, (v >>> 8) & 255, v & 255);\n\n  let h = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];\n  const rotr = (x, n) => (x >>> n) | (x << (32 - n));\n\n  for (let i = 0; i < bytes.length; i += 64) {\n    const w = new Array(64);\n    for (let t = 0; t < 16; t++) {\n      w[t] = (bytes[i + 4 * t] << 24) | (bytes[i + 4 * t + 1] << 16) | (bytes[i + 4 * t + 2] << 8) | bytes[i + 4 * t + 3];\n    }\n    for (let t = 16; t < 64; t++) {\n      const s0 = rotr(w[t - 15], 7) ^ rotr(w[t - 15], 18) ^ (w[t - 15] >>> 3);\n      const s1 = rotr(w[t - 2], 17) ^ rotr(w[t - 2], 19) ^ (w[t - 2] >>> 10);\n      w[t] = (w[t - 16] + s0 + w[t - 7] + s1) | 0;\n    }\n    let [a, b, c, d, e, f, g, hh] = h;\n    for (let t = 0; t < 64; t++) {\n      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);\n      const ch = (e & f) ^ (~e & g);\n      const t1 = (hh + S1 + ch + K256[t] + w[t]) | 0;\n      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);\n      const maj = (a & b) ^ (a & c) ^ (b & c);\n      const t2 = (S0 + maj) | 0;\n      hh = g; g = f; f = e; e = (d + t1) | 0; d = c; c = b; b = a; a = (t1 + t2) | 0;\n    }\n    h = [(h[0] + a) | 0, (h[1] + b) | 0, (h[2] + c) | 0, (h[3] + d) | 0, (h[4] + e) | 0, (h[5] + f) | 0, (h[6] + g) | 0, (h[7] + hh) | 0];\n  }\n  return h.map((x) => (x >>> 0).toString(16).padStart(8, '0')).join('');\n}\n\nlet nodeCrypto = null;\ntry {\n  nodeCrypto = require('crypto');\n} catch (_e) {\n  nodeCrypto = null;\n}\nconst sha256 = (s) => (nodeCrypto ? nodeCrypto.createHash('sha256').update(s).digest('hex') : sha256Pure(s));\n\nfunction sha256Hex(raw) {\n  const cleaned = String(raw || '').trim().toLowerCase();\n  return cleaned ? sha256(cleaned) : '';\n}\n\nfunction phoneDigits(raw) {\n  const digits = String(raw || '').replace(/[^\\d]/g, '');\n  return digits.length < 7 ? '' : digits;\n}\n\nfunction parseTs(raw) {\n  if (raw === undefined || raw === null || raw === '') return NaN;\n  const asNum = Number(raw);\n  if (Number.isFinite(asNum) && asNum > 0) return asNum;\n  return Date.parse(String(raw));\n}\n\nfunction buildIdentity(props) {\n  const p = props || {};\n  const hashed = {\n    email_sha256: sha256Hex(p.email),\n    phone_sha256: sha256Hex(phoneDigits(p.phone)),\n    first_name_sha256: sha256Hex(p.firstname),\n    last_name_sha256: sha256Hex(p.lastname)\n  };\n  const clickIds = {\n    li_fat_id: String(p.li_fat_id || p.hs_linkedin_click_id || '').trim(),\n    gclid: String(p.gclid || '').trim(),\n    wbraid: String(p.wbraid || '').trim(),\n    gbraid: String(p.gbraid || '').trim(),\n    fbc: String(p.fbc || '').trim(),\n    fbp: String(p.fbp || '').trim()\n  };\n  const ok = Boolean(hashed.email_sha256 || hashed.phone_sha256 || Object.values(clickIds).some(Boolean));\n  return { hashed, clickIds, ok };\n}\n\nconst targetSet = new Set(Array.isArray(ctx.target_milestones) ? ctx.target_milestones : ['SQL', 'OPPORTUNITY', 'CLOSED_WON']);\nconst contactsById = ctx.contacts_by_id && typeof ctx.contacts_by_id === 'object' ? ctx.contacts_by_id : {};\nconst sqlContactIds = Array.isArray(ctx.sql_contact_ids) ? ctx.sql_contact_ids : [];\nconst dealsList = Array.isArray(ctx.deals_list) ? ctx.deals_list : [];\nconst sinceMs = Date.parse(ctx.since_iso) || 0;\n\nconst events = [];\nconst skippedEvents = [];\nconst seenEventKeys = new Set();\n\n// SQL events come from contacts that entered the SQL stage in the window.\n// Opportunity and Closed-Won come from deals only, so one real conversion is never reported twice.\nif (targetSet.has('SQL')) {\n  for (const contactId of sqlContactIds) {\n    const props = contactsById[contactId] || {};\n    const eventKey = `contact_${contactId}_SQL`;\n    if (seenEventKeys.has(eventKey)) continue;\n    seenEventKeys.add(eventKey);\n\n    const ident = buildIdentity(props);\n    if (!ident.ok) {\n      skippedEvents.push({ event_key: eventKey, contact_id: contactId, milestone: 'SQL', reason: 'MISSING_HASHED_PII_AND_CLICK_IDS' });\n      continue;\n    }\n    const ts = parseTs(props.hs_lifecyclestage_salesqualifiedlead_date);\n    events.push({\n      event_id: eventKey,\n      milestone: 'SQL',\n      source_object: 'contact',\n      source_id: String(contactId),\n      event_time_iso: Number.isFinite(ts) && ts > 0 ? new Date(ts).toISOString() : ctx.triggered_at,\n      value: ctx.sql_value || 0,\n      currency: ctx.currency_code || 'USD',\n      hashed_pii: ident.hashed,\n      click_ids: ident.clickIds\n    });\n  }\n}\n\nfor (const dealItem of dealsList) {\n  const dProps = dealItem.properties || {};\n  const isWon = String(dProps.hs_is_closed_won || '').toLowerCase() === 'true';\n  const createdMs = parseTs(dProps.createdate);\n  const closedMs = parseTs(dProps.closedate);\n  const amountNum = Number(dProps.amount || 0);\n  const value = Number.isFinite(amountNum) && amountNum > 0 ? Number(amountNum.toFixed(2)) : 0;\n\n  // Use the first associated contact that actually has usable identifiers\n  const assocContacts = Array.isArray(dealItem.associated_contact_ids) ? dealItem.associated_contact_ids : [];\n  let ident = { hashed: {}, clickIds: {}, ok: false };\n  for (const cid of assocContacts) {\n    const candidate = buildIdentity(contactsById[String(cid)]);\n    if (candidate.ok) {\n      ident = candidate;\n      break;\n    }\n  }\n\n  const candidates = [];\n  if (targetSet.has('OPPORTUNITY') && Number.isFinite(createdMs) && createdMs >= sinceMs) {\n    candidates.push({ milestone: 'OPPORTUNITY', ts: createdMs });\n  }\n  if (targetSet.has('CLOSED_WON') && isWon && Number.isFinite(closedMs) && closedMs >= sinceMs) {\n    candidates.push({ milestone: 'CLOSED_WON', ts: closedMs });\n  }\n\n  for (const cand of candidates) {\n    const eventKey = `deal_${dealItem.deal_id}_${cand.milestone}`;\n    if (seenEventKeys.has(eventKey)) continue;\n    seenEventKeys.add(eventKey);\n\n    if (!ident.ok) {\n      skippedEvents.push({ event_key: eventKey, deal_id: dealItem.deal_id, milestone: cand.milestone, reason: 'MISSING_HASHED_PII_AND_CLICK_IDS' });\n      continue;\n    }\n    events.push({\n      event_id: eventKey,\n      milestone: cand.milestone,\n      source_object: 'deal',\n      source_id: String(dealItem.deal_id),\n      event_time_iso: new Date(cand.ts).toISOString(),\n      value,\n      currency: ctx.currency_code || 'USD',\n      hashed_pii: ident.hashed,\n      click_ids: ident.clickIds\n    });\n  }\n}\n\nconst cappedEvents = events.slice(0, ctx.max_batch_events);\n\n// Drop bulky raw HubSpot data before passing on\nconst { contacts_by_id, deals_list, sql_contact_ids, ...slimCtx } = ctx;\n\nreturn [\n  {\n    json: {\n      ...slimCtx,\n      has_events_to_dispatch: cappedEvents.length > 0,\n      qualified_events_count: cappedEvents.length,\n      truncated_events_count: Math.max(0, events.length - cappedEvents.length),\n      skipped_events_count: skippedEvents.length,\n      skipped_events_sample: skippedEvents.slice(0, 20),\n      conversion_events: cappedEvents\n    }\n  }\n];\n"
+      },
+      "id": "node_hash_normalize_events",
+      "name": "Hash PII & Normalize Milestone Events",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -720,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond_has_events",
+              "leftValue": "={{ $json.has_events_to_dispatch }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node_if_has_events",
+      "name": "Has Qualified Milestone Events?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        -460,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const data = $input.first().json;\n\nlet env = {};\ntry {\n  env = $env || {};\n} catch (_e) {\n  throw new Error('Environment variable access is blocked in Code nodes (N8N_BLOCK_ENV_ACCESS_IN_NODE). Set it to false on your n8n instance to run this workflow.');\n}\n\nconst httpRequest = this.helpers && typeof this.helpers.httpRequest === 'function' ? this.helpers.httpRequest.bind(this.helpers) : null;\nconst sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\n\nfunction parseJsonSafe(raw) {\n  if (!raw) return {};\n  if (typeof raw === 'object') return raw;\n  try {\n    return JSON.parse(String(raw));\n  } catch (_e) {\n    return {};\n  }\n}\n\nasync function postJson(url, headers, payload, maxAttempts, baseDelayMs) {\n  let lastErr;\n  for (let attempt = 1; attempt <= maxAttempts; attempt++) {\n    try {\n      if (httpRequest) {\n        return parseJsonSafe(await httpRequest({ method: 'POST', url, headers, body: payload, json: true }));\n      }\n      if (typeof fetch === 'function') {\n        const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(payload) });\n        if (!res.ok) {\n          const err = new Error(`HTTP ${res.status} from ${url.split('?')[0]}`);\n          err.statusCode = res.status;\n          throw err;\n        }\n        return parseJsonSafe(await res.text());\n      }\n      throw new Error('No HTTP client available in n8n Code node execution context.');\n    } catch (err) {\n      lastErr = err;\n      const status = Number(err?.statusCode || err?.httpCode || err?.response?.status || err?.response?.statusCode || 0);\n      if ((status === 429 || status >= 500 || status === 0) && attempt < maxAttempts) {\n        await sleep(baseDelayMs * Math.pow(2, attempt - 1));\n        continue;\n      }\n      throw err;\n    }\n  }\n  throw lastErr || new Error('Request failed');\n}\n\nconst events = Array.isArray(data.conversion_events) ? data.conversion_events : [];\nconst sandbox = Boolean(data.sandbox_mode);\nconst retryArgs = [data.retry_max_attempts, data.retry_base_delay_ms];\n\n// Idempotency ledger in workflow static data (persists on ACTIVE workflows, not manual test runs).\n// Every platform/event pair is sent at most once, even though lookback windows overlap.\nconst sd = $getWorkflowStaticData('global');\nif (!sd.sent_ledger || typeof sd.sent_ledger !== 'object') sd.sent_ledger = {};\nif (!sandbox) {\n  const cutoff = Date.now() - 14 * 24 * 60 * 60 * 1000;\n  for (const k of Object.keys(sd.sent_ledger)) {\n    if (Number(sd.sent_ledger[k]) < cutoff) delete sd.sent_ledger[k];\n  }\n}\nconst ledgerKey = (ch, id) => `${ch}:${id}`;\nconst alreadySent = (ch, id) => Boolean(sd.sent_ledger[ledgerKey(ch, id)]);\nconst markSent = (ch, id) => {\n  if (!sandbox) sd.sent_ledger[ledgerKey(ch, id)] = Date.now();\n};\nlet dedupedCount = 0;\n\nconst liRuleUrnByMilestone = {\n  SQL: String(env.LINKEDIN_CONVERSION_RULE_SQL || '').trim(),\n  OPPORTUNITY: String(env.LINKEDIN_CONVERSION_RULE_OPPORTUNITY || '').trim(),\n  CLOSED_WON: String(env.LINKEDIN_CONVERSION_RULE_CLOSED_WON || '').trim()\n};\nconst customerIdDigits = String(env.GOOGLE_ADS_CUSTOMER_ID || '').replace(/[^\\d]/g, '');\n// Accept either a full resource name or a bare numeric conversion action ID\nconst toActionResource = (raw) => {\n  const v = String(raw || '').trim();\n  if (!v) return '';\n  return /^\\d+$/.test(v) ? `customers/${customerIdDigits}/conversionActions/${v}` : v;\n};\nconst gadsActionByMilestone = {\n  SQL: toActionResource(env.GOOGLE_ADS_CONVERSION_ACTION_SQL),\n  OPPORTUNITY: toActionResource(env.GOOGLE_ADS_CONVERSION_ACTION_OPPORTUNITY),\n  CLOSED_WON: toActionResource(env.GOOGLE_ADS_CONVERSION_ACTION_CLOSED_WON)\n};\nconst metaEventNameByMilestone = {\n  SQL: String(env.META_EVENT_NAME_SQL || 'Lead').trim(),\n  OPPORTUNITY: String(env.META_EVENT_NAME_OPPORTUNITY || 'Schedule').trim(),\n  CLOSED_WON: String(env.META_EVENT_NAME_CLOSED_WON || 'Purchase').trim()\n};\n\nconst resultsByChannel = {\n  linkedin: { enabled: Boolean(data.linkedin_enabled), planned: 0, sent: 0, errors: [] },\n  google_ads: { enabled: Boolean(data.google_ads_enabled), planned: 0, sent: 0, errors: [] },\n  meta_capi: { enabled: Boolean(data.meta_capi_enabled), planned: 0, sent: 0, errors: [] }\n};\nconst plannedPayloads = [];\n\n// 1. LinkedIn Conversions API (batch create)\nif (data.linkedin_enabled) {\n  const items = [];\n  for (const ev of events) {\n    const ruleUrn = liRuleUrnByMilestone[ev.milestone] || '';\n    if (!ruleUrn) continue;\n    const userIds = [];\n    if (ev.hashed_pii.email_sha256) userIds.push({ idType: 'SHA256_EMAIL', idValue: ev.hashed_pii.email_sha256 });\n    if (ev.click_ids.li_fat_id) userIds.push({ idType: 'LINKEDIN_FIRST_PARTY_ADS_TRACKING_UUID', idValue: ev.click_ids.li_fat_id });\n    if (userIds.length === 0) continue;\n    if (alreadySent('linkedin', ev.event_id)) { dedupedCount += 1; continue; }\n    items.push({\n      id: ev.event_id,\n      payload: {\n        conversion: ruleUrn,\n        conversionHappenedAt: Date.parse(ev.event_time_iso) || Date.now(),\n        conversionValue: { currencyCode: ev.currency, amount: String(ev.value) },\n        user: { userIds },\n        eventId: ev.event_id\n      }\n    });\n  }\n  if (items.length > 0) {\n    if (sandbox) {\n      resultsByChannel.linkedin.planned = items.length;\n      plannedPayloads.push({ channel: 'linkedin', count: items.length, sample: items[0].payload });\n    } else {\n      try {\n        await postJson(\n          'https://api.linkedin.com/rest/conversionEvents',\n          {\n            Authorization: `Bearer ${String(env.LINKEDIN_ACCESS_TOKEN || '').trim()}`,\n            'Content-Type': 'application/json',\n            'LinkedIn-Version': data.linkedin_version,\n            'X-Restli-Protocol-Version': '2.0.0',\n            'X-RestLi-Method': 'BATCH_CREATE'\n          },\n          { elements: items.map((i) => i.payload) },\n          ...retryArgs\n        );\n        items.forEach((i) => markSent('linkedin', i.id));\n        resultsByChannel.linkedin.sent = items.length;\n      } catch (err) {\n        resultsByChannel.linkedin.errors.push(String(err?.message || 'LinkedIn CAPI error').slice(0, 300));\n      }\n    }\n  }\n}\n\n// 2. Google Ads Offline Click Conversions\nif (data.google_ads_enabled) {\n  const items = [];\n  for (const ev of events) {\n    const actionResource = gadsActionByMilestone[ev.milestone] || '';\n    const hasId = ev.click_ids.gclid || ev.click_ids.wbraid || ev.click_ids.gbraid;\n    if (!actionResource || !hasId) continue;\n    if (alreadySent('google_ads', ev.event_id)) { dedupedCount += 1; continue; }\n    // Google requires \"yyyy-mm-dd hh:mm:ss+|-hh:mm\" with no milliseconds\n    const dt = new Date(Date.parse(ev.event_time_iso) || Date.now());\n    const formattedTime = `${dt.toISOString().replace(/\\.\\d+Z$/, '').replace('T', ' ')}+00:00`;\n    const conv = {\n      conversionAction: actionResource,\n      conversionDateTime: formattedTime,\n      conversionValue: ev.value,\n      currencyCode: ev.currency,\n      orderId: ev.event_id\n    };\n    // Exactly one click identifier per conversion, each in its own field\n    if (ev.click_ids.gclid) conv.gclid = ev.click_ids.gclid;\n    else if (ev.click_ids.wbraid) conv.wbraid = ev.click_ids.wbraid;\n    else conv.gbraid = ev.click_ids.gbraid;\n    items.push({ id: ev.event_id, payload: conv });\n  }\n  if (items.length > 0) {\n    if (sandbox) {\n      resultsByChannel.google_ads.planned = items.length;\n      plannedPayloads.push({ channel: 'google_ads', count: items.length, sample: items[0].payload });\n    } else {\n      try {\n        const gadsHeaders = {\n          Authorization: `Bearer ${String(env.GOOGLE_ADS_ACCESS_TOKEN || '').trim()}`,\n          'developer-token': String(env.GOOGLE_ADS_DEVELOPER_TOKEN || '').trim(),\n          'Content-Type': 'application/json'\n        };\n        if (String(env.GOOGLE_ADS_LOGIN_CUSTOMER_ID || '').trim()) {\n          gadsHeaders['login-customer-id'] = String(env.GOOGLE_ADS_LOGIN_CUSTOMER_ID).replace(/[^\\d]/g, '');\n        }\n        const resp = await postJson(\n          `https://googleads.googleapis.com/${data.google_ads_version}/customers/${customerIdDigits}:uploadClickConversions`,\n          gadsHeaders,\n          { conversions: items.map((i) => i.payload), partialFailure: true },\n          ...retryArgs\n        );\n        // HTTP 200 can still carry per-row failures when partialFailure is on\n        const failedIdx = new Set();\n        const pfe = resp?.partialFailureError;\n        if (pfe) {\n          for (const d of Array.isArray(pfe.details) ? pfe.details : []) {\n            for (const e of Array.isArray(d.errors) ? d.errors : []) {\n              const el = (e?.location?.fieldPathElements || []).find((p) => p.fieldName === 'conversions');\n              if (el && Number.isInteger(el.index)) failedIdx.add(el.index);\n            }\n          }\n          resultsByChannel.google_ads.errors.push(`partial failure (${failedIdx.size || 'unknown'} rows): ${String(pfe.message || '').slice(0, 250)}`);\n        }\n        const unparseableFailure = Boolean(pfe) && failedIdx.size === 0;\n        items.forEach((it, idx) => {\n          if (!failedIdx.has(idx) && !unparseableFailure) {\n            markSent('google_ads', it.id);\n            resultsByChannel.google_ads.sent += 1;\n          }\n        });\n      } catch (err) {\n        resultsByChannel.google_ads.errors.push(String(err?.message || 'Google Ads upload error').slice(0, 300));\n      }\n    }\n  }\n}\n\n// 3. Meta Conversions API\nif (data.meta_capi_enabled) {\n  const items = [];\n  for (const ev of events) {\n    const userData = {};\n    if (ev.hashed_pii.email_sha256) userData.em = [ev.hashed_pii.email_sha256];\n    if (ev.hashed_pii.phone_sha256) userData.ph = [ev.hashed_pii.phone_sha256];\n    if (ev.hashed_pii.first_name_sha256) userData.fn = [ev.hashed_pii.first_name_sha256];\n    if (ev.hashed_pii.last_name_sha256) userData.ln = [ev.hashed_pii.last_name_sha256];\n    if (ev.click_ids.fbc) userData.fbc = ev.click_ids.fbc;\n    if (ev.click_ids.fbp) userData.fbp = ev.click_ids.fbp;\n    if (Object.keys(userData).length === 0) continue;\n    if (alreadySent('meta_capi', ev.event_id)) { dedupedCount += 1; continue; }\n    items.push({\n      id: ev.event_id,\n      payload: {\n        event_name: metaEventNameByMilestone[ev.milestone] || 'Lead',\n        event_time: Math.floor((Date.parse(ev.event_time_iso) || Date.now()) / 1000),\n        event_id: ev.event_id,\n        action_source: 'system_generated',\n        user_data: userData,\n        custom_data: {\n          currency: ev.currency,\n          value: ev.value,\n          lifecycle_milestone: ev.milestone,\n          event_source: 'crm',\n          lead_event_source: 'HubSpot'\n        }\n      }\n    });\n  }\n  if (items.length > 0) {\n    if (sandbox) {\n      resultsByChannel.meta_capi.planned = items.length;\n      plannedPayloads.push({ channel: 'meta_capi', count: items.length, sample: items[0].payload });\n    } else {\n      try {\n        // Token goes in the request body, not the URL, so it cannot leak into logs or error messages\n        const resp = await postJson(\n          `https://graph.facebook.com/${data.meta_graph_version}/${String(env.META_PIXEL_ID || '').trim()}/events`,\n          { 'Content-Type': 'application/json' },\n          { data: items.map((i) => i.payload), access_token: String(env.META_CAPI_ACCESS_TOKEN || '').trim() },\n          ...retryArgs\n        );\n        items.forEach((i) => markSent('meta_capi', i.id));\n        resultsByChannel.meta_capi.sent = items.length;\n        if (typeof resp?.events_received === 'number' && resp.events_received < items.length) {\n          resultsByChannel.meta_capi.errors.push(`Meta accepted ${resp.events_received} of ${items.length} events`);\n        }\n      } catch (err) {\n        resultsByChannel.meta_capi.errors.push(String(err?.message || 'Meta CAPI error').slice(0, 300));\n      }\n    }\n  }\n}\n\nconst totalSent = resultsByChannel.linkedin.sent + resultsByChannel.google_ads.sent + resultsByChannel.meta_capi.sent;\nconst totalPlanned = resultsByChannel.linkedin.planned + resultsByChannel.google_ads.planned + resultsByChannel.meta_capi.planned;\nconst allErrors = [\n  ...resultsByChannel.linkedin.errors.map((e) => `linkedin: ${e}`),\n  ...resultsByChannel.google_ads.errors.map((e) => `google_ads: ${e}`),\n  ...resultsByChannel.meta_capi.errors.map((e) => `meta_capi: ${e}`)\n];\n\nreturn [\n  {\n    json: {\n      run_id: data.run_id,\n      timestamp: new Date().toISOString(),\n      sandbox_mode: sandbox,\n      status: allErrors.length > 0 ? 'COMPLETED_WITH_ERRORS' : 'COMPLETED',\n      qualified_events_count: events.length,\n      truncated_events_count: data.truncated_events_count || 0,\n      skipped_events_count: data.skipped_events_count || 0,\n      deduped_count: dedupedCount,\n      total_planned: totalPlanned,\n      total_sent: totalSent,\n      channels: resultsByChannel,\n      sandbox_planned_samples: sandbox ? plannedPayloads.slice(0, 6) : [],\n      errors: allErrors,\n      should_notify_slack: Boolean(data.should_notify_slack)\n    }\n  }\n];\n"
+      },
+      "id": "node_dispatch_capi_channels",
+      "name": "Dispatch Hashed Events to LinkedIn, Google & Meta",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -180,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 3. Multi-Platform CAPI & Offline Dispatch\nSends SHA-256 hashed PII and click IDs to LinkedIn, Google Ads and Meta with retry backoff, a per-platform sent-ledger (no duplicates across overlapping windows) and strict `SANDBOX_MODE` gating.",
+        "height": 220,
+        "width": 360,
+        "color": 6
+      },
+      "id": "sticky_stage_3_dispatch",
+      "name": "Sticky: Stage 3 - CAPI Dispatch",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -220,
+        -20
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const prev = $input.first().json;\nreturn [\n  {\n    json: {\n      run_id: prev.run_id,\n      timestamp: new Date().toISOString(),\n      sandbox_mode: Boolean(prev.sandbox_mode),\n      status: 'NO_QUALIFIED_EVENTS',\n      qualified_events_count: 0,\n      truncated_events_count: 0,\n      skipped_events_count: prev.skipped_events_count || 0,\n      deduped_count: 0,\n      total_planned: 0,\n      total_sent: 0,\n      channels: {\n        linkedin: { enabled: Boolean(prev.linkedin_enabled), planned: 0, sent: 0, errors: [] },\n        google_ads: { enabled: Boolean(prev.google_ads_enabled), planned: 0, sent: 0, errors: [] },\n        meta_capi: { enabled: Boolean(prev.meta_capi_enabled), planned: 0, sent: 0, errors: [] }\n      },\n      sandbox_planned_samples: [],\n      errors: [],\n      // An empty 30-minute window is normal, so it never pings Slack\n      should_notify_slack: false\n    }\n  }\n];\n"
+      },
+      "id": "node_no_events_summary",
+      "name": "Build No-Events Run Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -180,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const summary = $input.first().json;\nconst lines = [\n  `*HubSpot Offline CAPI Feedback Loop* (\\`${summary.run_id}\\`) - *${summary.status}*`,\n  `\\u2022 Mode: ${summary.sandbox_mode ? 'SANDBOX_MODE (no external ad writes)' : 'LIVE_DISPATCH'}`,\n  `\\u2022 Qualified Events: ${summary.qualified_events_count || 0} | Skipped (No PII/Click ID): ${summary.skipped_events_count || 0} | Already Sent: ${summary.deduped_count || 0}`,\n  `\\u2022 Sent: ${summary.total_sent || 0} | Planned (Sandbox): ${summary.total_planned || 0} | Errors: ${(summary.errors || []).length}`\n];\nif (summary.truncated_events_count > 0) {\n  lines.push(`\\u2022 Truncated by MAX_BATCH_EVENTS: ${summary.truncated_events_count}`);\n}\nif (Array.isArray(summary.errors) && summary.errors.length > 0) {\n  lines.push(`\\u2022 Errors: ${summary.errors.join(' | ').slice(0, 400)}`);\n}\nconst digestText = lines.join('\\n');\n\nreturn [{ json: { ...summary, slack_payload: { text: digestText }, digest_text: digestText } }];\n"
+      },
+      "id": "node_build_digest_payload",
+      "name": "Build Observability & Slack Digest",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        120,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond_should_notify_slack",
+              "leftValue": "={{ $json.should_notify_slack }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node_if_notify_slack",
+      "name": "Should Post Slack Alert?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        360,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SLACK_WEBHOOK_URL }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.slack_payload) }}",
+        "options": {
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "node_http_post_slack",
+      "name": "Post Slack Run Digest",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        600,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const digestCtx = $('Build Observability & Slack Digest').first()?.json || {};\nconst { should_notify_slack, slack_payload, ...cleanOutput } = digestCtx;\n\nreturn [\n  {\n    json: {\n      ...cleanOutput,\n      slack_post_attempted: Boolean(should_notify_slack)\n    }\n  }\n];\n"
+      },
+      "id": "node_finalize_output",
+      "name": "Finalize Run Summary Output",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        840,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 4. Observability & Final Output\nBuilds structured telemetry and posts a Slack summary only when `SANDBOX_MODE=false`, `SLACK_WEBHOOK_URL` is set and the run actually had events. Empty windows stay silent. The response never contains webhook URLs.",
+        "height": 220,
+        "width": 360,
+        "color": 3
+      },
+      "id": "sticky_stage_4_observability",
+      "name": "Sticky: Stage 4 - Observability",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        80,
+        -20
+      ]
+    }
+  ],
+  "connections": {
+    "Every 30m Lifecycle Sync Schedule": {
+      "main": [
+        [
+          {
+            "node": "Normalize & Validate Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual / On-Demand CAPI Webhook": {
+      "main": [
+        [
+          {
+            "node": "Normalize & Validate Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize & Validate Config": {
+      "main": [
+        [
+          {
+            "node": "Fetch HubSpot Lifecycle & Deal Milestones",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch HubSpot Lifecycle & Deal Milestones": {
+      "main": [
+        [
+          {
+            "node": "Hash PII & Normalize Milestone Events",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Hash PII & Normalize Milestone Events": {
+      "main": [
+        [
+          {
+            "node": "Has Qualified Milestone Events?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Qualified Milestone Events?": {
+      "main": [
+        [
+          {
+            "node": "Dispatch Hashed Events to LinkedIn, Google & Meta",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build No-Events Run Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Dispatch Hashed Events to LinkedIn, Google & Meta": {
+      "main": [
+        [
+          {
+            "node": "Build Observability & Slack Digest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build No-Events Run Summary": {
+      "main": [
+        [
+          {
+            "node": "Build Observability & Slack Digest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Observability & Slack Digest": {
+      "main": [
+        [
+          {
+            "node": "Should Post Slack Alert?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Should Post Slack Alert?": {
+      "main": [
+        [
+          {
+            "node": "Post Slack Run Digest",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Finalize Run Summary Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Post Slack Run Digest": {
+      "main": [
+        [
+          {
+            "node": "Finalize Run Summary Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "staticData": null,
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}
