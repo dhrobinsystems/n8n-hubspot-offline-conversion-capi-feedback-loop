@@ -32,6 +32,8 @@ Optimizing paid acquisition solely on form fills or raw leads trains ad platform
 
 ## Architecture & Node Breakdown
 
+![Workflow Overview](assets/workflow-overview.png)
+
 ### ASCII Flow Diagram
 
 ```text
